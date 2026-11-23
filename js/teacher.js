@@ -1,15 +1,17 @@
 // ============================================================
 //  Панель учителя
 // ============================================================
-const TTABS = [["overview", "Обзор"], ["lessons", "Уроки"], ["cards", "Карточки"], ["mod", "Проверка"], ["people", "Группа"], ["att", "Посещаемость"], ["points", "Баллы"], ["classes", "Классы"]];
+const TTABS = [["overview", "Обзор"], ["lessons", "Уроки"], ["cards", "Карточки"], ["mod", "Проверка"], ["hw", "ДЗ"], ["people", "Группа"], ["att", "Посещаемость"], ["points", "Баллы"], ["classes", "Классы"]];
 let tLesson = null;           // выбранный урок во вкладках «Карточки» / «Посещаемость»
 let editLessonId = null, editCardId = null;
 
 function teacherView(tab = "overview", arg) {
   const pend = S.cards.filter((c) => c.status === "pending").length + S.questions.filter((x) => x.status === "pending").length;
-  const fn = { overview: tOverview, lessons: tLessons, cards: tCards, mod: tMod, people: tPeople, att: tAtt, points: tPoints, student: tStudent, classes: tClasses }[tab] || tOverview;
+  if (tab === "hw") { if (!window._hwOpen) { window._hwOpen = true; window._hwSeen = hwSeenAt(); markHwSeen(); refreshHw(); } } else window._hwOpen = false;
+  const hwBadge = tab === "hw" ? 0 : hwNew();
+  const fn = { overview: tOverview, lessons: tLessons, cards: tCards, mod: tMod, hw: tHw, people: tPeople, att: tAtt, points: tPoints, student: tStudent, classes: tClasses }[tab] || tOverview;
   return html`<h1>Панель учителя</h1>${classBar()}
-  <div class="tabs">${TTABS.map(([k, n]) => html`<a href="#/t/${k}" class="${k === tab ? "on" : ""}">${n}${k === "mod" && pend ? html` <span class="badge bad">${pend}</span>` : ""}</a>`)}</div>
+  <div class="tabs">${TTABS.map(([k, n]) => html`<a href="#/t/${k}" class="${k === tab ? "on" : ""}">${n}${k === "mod" && pend ? html` <span class="badge bad">${pend}</span>` : ""}${k === "hw" && hwBadge ? html` <span class="badge bad">${hwBadge}</span>` : ""}</a>`)}</div>
   ${fn(arg)}`;
 }
 const pubLessons = () => S.lessons.filter((l) => l.published);
@@ -19,6 +21,32 @@ function pickLesson() {
 }
 const lessonSelect = (name = "lesson") => html`<select data-change="pickLesson" name="${name}">${S.lessons.map((l) => html`<option value="${l.id}" ${l.id === tLesson ? "selected" : ""}>Урок ${l.num}: ${l.title}${l.published ? "" : " (черновик)"}</option>`)}</select>`;
 CHG.pickLesson = (el) => { tLesson = el.value; render(); };
+
+// ---------- ДОМАШНИЕ ЗАДАНИЯ (ответы учеников) ----------
+const hwSeenKey = () => "lemalar_hw_seen_" + (S.me?.uid || "");
+function hwSeenAt() { try { return localStorage.getItem(hwSeenKey()) || ""; } catch { return ""; } }
+function markHwSeen() { try { localStorage.setItem(hwSeenKey(), new Date().toISOString()); } catch {} }
+const hwNew = () => { const seen = hwSeenAt(); return S.hw.filter((h) => h.created_at && h.created_at > seen).length; };
+async function refreshHw() {      // подтягиваем свежие ответы: список в памяти устаревает, пока вкладка открыта
+  try {
+    const ids = new Set(students().map((p) => p.uid)), rows = await q(S.sb.from("homework_answers").select("*"));
+    S.hw = rows.filter((h) => ids.has(h.user_id)); if (window._hwOpen) render();
+  } catch (e) { toast(errMsg(e), "err"); }
+}
+ACT.hwRefresh = () => { refreshHw(); toast("Обновляю…"); };
+function tHw() {
+  const lid = pickLesson();
+  if (!lid) return html`<div class="card">Сначала создайте урок.</div>`;
+  const l = lessonById(lid), seen = window._hwSeen || "", reg = students();
+  const rows = S.hw.filter((h) => h.lesson_id === lid).sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+  const done = new Set(rows.map((h) => h.user_id)), miss = reg.filter((p) => !done.has(p.uid));
+  return html`<div class="card"><div class="row between"><label style="margin:0">Урок</label><button class="btn sm soft" data-act="hwRefresh">↻ Обновить</button></div>${lessonSelect()}
+    ${l.homework ? html`<p class="small mt"><b>Задание:</b> <span style="white-space:pre-wrap">${l.homework}</span>${l.homework_due ? html` <span class="muted">· срок ${fmtDate(l.homework_due)}</span>` : ""}</p>` : html`<p class="small muted mt">К этому уроку ДЗ не задано.</p>`}
+    <p class="small muted">Сдали: <b>${rows.length}</b> из ${reg.length}${rows.some((h) => h.created_at > seen) ? html` · <span class="badge bad">новых: ${rows.filter((h) => h.created_at > seen).length}</span>` : ""}</p></div>
+  <div class="card"><h3>Ответы</h3><div class="list">${rows.map((h) => html`<div class="item"><div class="row between"><a href="${studentHref(h.user_id)}"><b>${fullName(person(h.user_id))}</b></a><span class="tiny muted">${h.created_at && h.created_at > seen ? html`<span class="badge bad">новое</span> ` : ""}${h.created_at ? fmtDateTime(h.created_at) : ""}</span></div>
+    <div style="white-space:pre-wrap" class="mt">${h.answer}</div></div>`)}${rows.length ? "" : html`<div class="muted item">Пока никто не сдал.</div>`}</div></div>
+  ${miss.length && l.homework ? html`<div class="card"><h3>Ещё не сдали (${miss.length})</h3>${miss.map((p) => html`<span class="badge grey" style="margin:2px">${fullName(p)}</span>`)}</div>` : ""}`;
+}
 
 // ---------- ОБЗОР ----------
 function studentRows() {

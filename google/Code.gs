@@ -670,6 +670,54 @@ function ensureMigrated_() {
     PropertiesService.getScriptProperties().setProperty('SCHEMA_VER', SCHEMA_VER);
   } finally { lock.releaseLock(); }
 }
+// ================================================================ УВЕДОМЛЕНИЯ НА ПОЧТУ
+// Раз в 10 минут (если появилось что-то новое) приходит одно письмо учителю: новые ДЗ, вопросы и сообщения в обсуждениях,
+// предложенные учениками карточки и вопросы к тесту. Включается один раз запуском setupNotifications().
+const NOTIFY_EMAIL = '';   // пусто = на почту владельца этой таблицы (аккаунт, где вы вошли)
+const SITE_URL = 'https://tegzy05.github.io/lemalar/';
+function setupNotifications() {
+  ScriptApp.getProjectTriggers().filter((t) => t.getHandlerFunction() === 'notifyDigest').forEach((t) => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('notifyDigest').timeBased().everyMinutes(10).create();
+  PropertiesService.getScriptProperties().setProperty('NOTIFY_LAST', nowIso_());
+  const to = NOTIFY_EMAIL || Session.getEffectiveUser().getEmail();
+  MailApp.sendEmail(to, 'Лемалар: уведомления включены', 'Теперь сюда будут приходить новости: сданные ДЗ, вопросы и сообщения в обсуждениях, предложенные карточки и вопросы к тесту.\nПисьмо приходит не чаще раза в 10 минут и только если появилось что-то новое.\n\nСайт: ' + SITE_URL);
+  Logger.log('Уведомления включены, письма будут приходить на ' + to);
+  return to;
+}
+function stopNotifications() {
+  ScriptApp.getProjectTriggers().filter((t) => t.getHandlerFunction() === 'notifyDigest').forEach((t) => ScriptApp.deleteTrigger(t));
+  Logger.log('Уведомления выключены');
+}
+function notifyDigest() {
+  const props = PropertiesService.getScriptProperties(), last = props.getProperty('NOTIFY_LAST') || nowIso_(), started = nowIso_();
+  if (!props.getProperty('SSID')) return;
+  const db = new DB_(), news = (r) => (r.created_at || '') > last;
+  const prof = {}; db.t('profiles').rows.forEach((p) => { prof[p.uid] = p; });
+  const cls = {}; db.t('classes').rows.forEach((c) => { cls[c.id] = c.name; });
+  const les = {}; db.t('lessons').rows.forEach((l) => { les[l.id] = l; });
+  const who = (uid) => { const p = prof[uid]; return p ? p.first_name + ' ' + p.last_name : 'ученик'; };
+  const where = (lid) => { const l = les[lid]; return l ? 'Урок ' + l.num + (cls[l.class_id] ? ' · ' + cls[l.class_id] : '') : ''; };
+  const cut = (t, n) => { t = String(t || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
+  const isStudent = (uid) => prof[uid] && prof[uid].role === 'student';
+  const hw = db.t('homework_answers').rows.filter((r) => news(r) && isStudent(r.user_id));
+  const posts = db.t('posts').rows.filter((r) => news(r) && isStudent(r.user_id));
+  const cards = db.t('cards').rows.filter((r) => news(r) && r.status === 'pending' && isStudent(r.author));
+  const qs = db.t('questions').rows.filter((r) => news(r) && r.status === 'pending' && isStudent(r.author));
+  const total = hw.length + posts.length + cards.length + qs.length;
+  if (!total) { props.setProperty('NOTIFY_LAST', started); return 0; }
+  const out = [];
+  if (hw.length) { out.push('📝 Новые домашние задания: ' + hw.length); hw.forEach((r) => out.push('  • ' + who(r.user_id) + ' (' + where(r.lesson_id) + '): ' + cut(r.answer, 160))); out.push(''); }
+  if (posts.length) { out.push('💬 Новые сообщения в обсуждениях: ' + posts.length); posts.forEach((r) => out.push('  • ' + who(r.user_id) + ' (' + where(r.lesson_id) + '): ' + cut(r.body, 160))); out.push(''); }
+  if (cards.length) { out.push('🗂 Предложены карточки: ' + cards.length + ' — нужна проверка'); cards.forEach((r) => out.push('  • ' + who(r.author) + ': ' + cut(r.term, 60) + ' — ' + cut(r.translation, 60))); out.push(''); }
+  if (qs.length) { out.push('❓ Предложены вопросы к тесту: ' + qs.length + ' — нужна проверка'); qs.forEach((r) => out.push('  • ' + who(r.author) + ': ' + cut(r.question, 120))); out.push(''); }
+  out.push('Открыть сайт: ' + SITE_URL);
+  const parts = [];
+  if (hw.length) parts.push('ДЗ: ' + hw.length); if (posts.length) parts.push('обсуждения: ' + posts.length); if (cards.length + qs.length) parts.push('на проверку: ' + (cards.length + qs.length));
+  MailApp.sendEmail(NOTIFY_EMAIL || Session.getEffectiveUser().getEmail(), 'Лемалар: ' + parts.join(', '), out.join('\n'));
+  props.setProperty('NOTIFY_LAST', started);
+  return total;
+}
+
 /** Аварийно: забыли пароль учителя. Запустите эту функцию в редакторе, затем на сайте откройте «Регистрация», введите код учителя и задайте новый пароль. */
 function resetTeacherPassword() {
   const db = new DB_(), t = db.t('profiles').rows.find((r) => r.role === 'teacher');
