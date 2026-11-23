@@ -196,6 +196,13 @@ function tCards() {
     <p class="small muted">Одна карточка — одна строка, поля через « | »:<br><code>слово | перевод | объяснение | пример | источник</code><br>Первые три поля обязательны (объяснение — обязательно!). Для идеи добавьте в начало <code>#</code>.</p>
     <textarea name="text" style="min-height:160px" required placeholder="Ихлас | искренность | Делать дело ради Бога без показности | Помогать, не рассказывая | Лема 1"></textarea>
     <button class="btn block mt">Импортировать</button></form></details></div>
+  <div class="card"><details><summary>📝 Вопросы к тесту (массовая вставка)</summary>
+    <form data-form="bulkQ" class="mt"><input type="hidden" name="lesson_id" value="${lid}">
+    <p class="small muted">Один вопрос — одна строка, поля через « | »:<br><code>вопрос | вариант 1 | вариант 2 | вариант 3 | вариант 4 | номер верного (1–4) | объяснение</code><br>Нужно ровно 4 варианта и объяснение. Варианты в тесте перемешиваются сами.</p>
+    <textarea name="text" style="min-height:160px" required placeholder="Что такое унсият? | Страх | Близость со всем вокруг | Одиночество | Богатство | 2 | Унсият — считать всё вокруг другом и знакомым"></textarea>
+    <button class="btn block mt">Добавить вопросы</button></form></details></div>
+  <div class="card"><h3>Вопросы к тесту (${lessonQuestions(lid).length})</h3><div class="list">${lessonQuestions(lid).map((x) => html`<div class="item"><div class="row between"><div class="grow"><b>${x.question}</b>${x.options.map((o, i) => html`<div class="small">${i === x.correct ? "✅" : "▫️"} ${o}</div>`)}<div class="small muted">${x.explanation}</div></div>
+    <button class="btn sm ghost" data-act="rejectQ" data-id="${x.id}" title="Удалить">✕</button></div></div>`)}${lessonQuestions(lid).length ? "" : html`<div class="muted item">Вопросов пока нет. Тест строится из карточек урока и этих вопросов.</div>`}</div></div>
   <div class="card"><h3>Карточки урока (${cs.length})</h3><div class="list">${cs.map((c) => html`<div class="item"><div class="row between"><div class="grow"><b dir="auto">${c.term}</b> — ${c.translation} ${c.kind === "idea" ? html`<span class="badge">идея</span>` : ""}</div>
     <button class="btn sm soft" data-act="editCard" data-id="${c.id}">✎</button><button class="btn sm ghost" data-act="delCard" data-id="${c.id}">✕</button></div>
     <div class="small muted">${c.explanation}</div></div>`)}${cs.length ? "" : html`<div class="muted item">Пока пусто.</div>`}</div></div>`;
@@ -228,6 +235,20 @@ FORM.bulk = async (f, fd) => {
   if (!rows.length) throw new Error("Нет строк для импорта");
   const saved = await q(S.sb.from("cards").insert(rows).select());
   S.cards.push(...(saved || rows.map((r) => ({ ...r, id: uuid() })))); toast(`Добавлено карточек: ${rows.length}`, "ok"); render();
+};
+
+FORM.bulkQ = async (f, fd) => {
+  const lid = fd.get("lesson_id"), rows = [], bad = [];
+  fd.get("text").split(/\r?\n/).map((s) => s.trim()).filter(Boolean).forEach((line, i) => {
+    line = line.replace(/^\d+[.)]\s+/, "");
+    const p = line.split("|").map((s) => s.trim()), correct = Number(p[5]) - 1;
+    if (p.length < 7 || !p[0] || p.slice(1, 5).some((o) => !o) || !(correct >= 0 && correct <= 3 && Number.isInteger(correct)) || !p[6] || p[6].length < 3) bad.push(i + 1);
+    else rows.push({ lesson_id: lid, question: p[0], options: p.slice(1, 5), correct, explanation: p[6], status: "approved" });
+  });
+  if (bad.length) throw new Error(`Проверьте строки: ${bad.join(", ")} (нужно: вопрос, 4 варианта, номер верного 1–4, объяснение). Ничего не добавлено.`);
+  if (!rows.length) throw new Error("Нет строк для импорта");
+  const saved = await q(S.sb.from("questions").insert(rows).select());
+  S.questions.push(...(saved || rows.map((r) => ({ ...r, id: uuid() })))); toast(`Добавлено вопросов: ${rows.length}`, "ok"); render();
 };
 
 // ---------- ПРОВЕРКА предложений ----------
