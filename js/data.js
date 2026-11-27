@@ -79,44 +79,98 @@ async function doRegister(code, password) {
   await q(S.sb.rpc("claim_invite", { p_code: code }));
   await afterAuth();
 }
-async function doLogout() { await S.sb.auth.signOut(); S.me = null; location.hash = "#/"; render(); }
+async function doLogout() { snapClear(); await S.sb.auth.signOut(); S.me = null; location.hash = "#/"; render(); }
+
+// ---------- загрузка данных ----------
+// Всё нужное для экрана просим одним пакетом (клиент склеивает одновременные запросы в один HTTP-запрос),
+// а последнюю загрузку храним на телефоне: при следующем открытии экран показывается сразу, свежие данные подгружаются в фоне.
+const SNAP_KEY = "lemalar_snap_v1";
+function snapLoad(uid) { try { const x = JSON.parse(localStorage.getItem(SNAP_KEY) || "null"); return x && x.uid === uid && x.raw && x.raw.me ? x : null; } catch { return null; } }
+function snapSave(raw) { if (S.preview || S.demo || !S.me) return; try { localStorage.setItem(SNAP_KEY, JSON.stringify({ uid: S.me.uid, at: Date.now(), raw })); } catch {} }
+function snapClear() { try { localStorage.removeItem(SNAP_KEY); } catch {} }
+window.addEventListener("lemalar-unauthorized", snapClear);
+// Копия из текущего состояния — чтобы сохранённые данные включали ответы, сделанные после последней загрузки
+function stateRaw() {
+  const checks = []; Object.keys(S.checkins).forEach((u) => S.checkins[u].forEach((day) => checks.push({ user_id: u, day })));
+  return { me: S.me, cid: S.classId, classes: S.classes, people: S.allPeople, lessons: S.allLessons, cards: S.cards, questions: S.questions,
+    progress: Object.values(S.progress), board: Object.values(S.board), checks, attempts: S.attempts, hw: S.hw, diary: S.diary, att: S.att, posts: S.posts,
+    stats: isStaff() ? [Object.values(S.tProg), Object.values(S.tCards), S.tTests] : null };
+}
+let snapTimer = null;
+function snapSaveSoon() { if (!S.me || S.preview || S.demo || !S.loadedAt) return; clearTimeout(snapTimer); snapTimer = setTimeout(() => { try { snapSave(stateRaw()); } catch (e) { console.warn(e); } }, 1000); }
+window.addEventListener("lemalar-write", snapSaveSoon);
+window.addEventListener("pagehide", () => { if (snapTimer) { clearTimeout(snapTimer); try { snapSave(stateRaw()); } catch {} } });
+
+let touchTimer = null;
+function touchLater() {   // «был в сети» — отдельным запросом и позже, чтобы запись не задерживала загрузку
+  clearTimeout(touchTimer); touchTimer = setTimeout(() => { if (S.me && !S.preview) S.sb.rpc("touch").then(() => {}); }, 2500);
+}
 
 async function afterAuth() {
   const { data } = await S.sb.auth.getSession();
   const uid = data.session?.user?.id;
   if (!uid) { S.me = null; return; }
-  const me = await q(S.sb.from("profiles").select("*").eq("auth_id", uid).maybeSingle());
-  if (!me) { S.me = null; throw new Error("Аккаунт не привязан к списку группы. Обратитесь к учителю."); }
-  S.me = me;
-  S.sb.rpc("touch").then(() => {});
-  await loadAll();
+  await loadAll({ uid });
+  touchLater();
+}
+// Показ из сохранённой копии (без сети). Возвращает true, если копия есть и экран можно рисовать сразу.
+function showFromSnapshot(uid) {
+  const snap = snapLoad(uid); if (!snap) return false;
+  try { applyAll(snap.raw); S.fromSnap = snap.at; S.loadedAt = 0; return true; } catch (e) { console.warn(e); snapClear(); return false; }
 }
 
 function pickClassId(classes) {
   let id = null; try { id = localStorage.getItem("lemalar_class"); } catch {}
   return classes.find((c) => c.id === id) ? id : (classes[0] || {}).id || null;
 }
-async function loadAll() {
-  const uid = S.me.uid, t = isTeacher(), staff = isStaff();
-  S.classId = t ? S.classId : S.me.class_id;
-  const cr = await q(S.sb.from("classes").select("*").order("name", { ascending: true }));
-  S.classes = cr;
-  if (t) S.classId = classById(S.classId) ? S.classId : pickClassId(cr);
-  const cid = S.classId;
-  const [people, lessons, cards, questions, progress, board, checks, attempts, hw, diary, att, posts] = await Promise.all([
-    q(S.sb.from("people").select("*")),
-    q(S.sb.from("lessons").select("*").order("num", { ascending: true })),
-    q(S.sb.from("cards").select("*").order("created_at", { ascending: true })),
-    q(S.sb.from("questions").select("*").order("created_at", { ascending: true })),
-    q(S.sb.from("progress").select("*").eq("user_id", uid)),
-    q(S.sb.rpc("leaderboard", { p_class: cid })),
-    q(S.sb.rpc("checkins", { p_days: 60, p_class: cid })),
-    q(S.sb.from("attempts").select("*").eq("user_id", uid)),
-    staff ? q(S.sb.from("homework_answers").select("*")) : q(S.sb.from("homework_answers").select("*").eq("user_id", uid)),
-    q(S.sb.from("diary").select("*").eq("user_id", uid).order("day", { ascending: false })),
-    staff ? q(S.sb.from("attendance").select("*")) : q(S.sb.from("attendance").select("*").eq("user_id", uid)),
-    q(S.sb.from("posts").select("*").order("created_at", { ascending: true })),
+// opts.uid — загрузка при входе: свой профиль приходит в том же пакете
+async function loadAll(opts = {}) {
+  const raw = await fetchAll(opts);
+  applyAll(raw);
+  if (!opts.noSave) snapSave(raw);
+  S.fromSnap = 0; S.loadedAt = Date.now();
+  return raw;
+}
+async function fetchAll(opts = {}) {
+  const sb = S.sb, uid = opts.uid || S.me.uid, prevMe = opts.uid ? null : S.me;
+  // роль и класс знаем из прошлой загрузки (или из текущего профиля), чтобы не ждать отдельный запрос
+  const guessMe = prevMe || snapLoad(uid)?.raw.me || null;
+  const guessStaff = guessMe ? guessMe.role === "teacher" || guessMe.role === "observer" : false;
+  const guessCid = guessMe ? (guessMe.role === "teacher" ? (S.classId || (() => { try { return localStorage.getItem("lemalar_class"); } catch { return null; } })()) : guessMe.class_id) : null;
+  const meP = prevMe ? Promise.resolve(prevMe) : q(sb.from("profiles").select("*").eq("auth_id", uid).maybeSingle());
+  const stats = () => Promise.all([q(sb.rpc("progress_summary")), q(sb.rpc("card_stats")), q(sb.rpc("test_summary"))]);
+  const parts = Promise.all([
+    q(sb.from("classes").select("*").order("name", { ascending: true })),
+    q(sb.from("people").select("*")),
+    q(sb.from("lessons").select("*").order("num", { ascending: true })),
+    q(sb.from("cards").select("*").order("created_at", { ascending: true })),
+    q(sb.from("questions").select("*").order("created_at", { ascending: true })),
+    q(sb.from("progress").select("*").eq("user_id", uid)),
+    q(sb.rpc("leaderboard", { p_class: guessCid })),
+    q(sb.rpc("checkins", { p_days: 60, p_class: guessCid })),
+    q(sb.from("attempts").select("*").eq("user_id", uid)),
+    q(sb.from("homework_answers").select("*")),      // ученику сервер отдаёт только его ответы
+    q(sb.from("diary").select("*").eq("user_id", uid).order("day", { ascending: false })),
+    q(sb.from("attendance").select("*")),            // то же самое
+    q(sb.from("posts").select("*").order("created_at", { ascending: true })),
   ]);
+  const statsP = guessStaff ? stats() : null;
+  const me = await meP;
+  if (!me) { S.me = null; throw new Error("Аккаунт не привязан к списку группы. Обратитесь к учителю."); }
+  const [classes, people, lessons, cards, questions, progress, board, checks, attempts, hw, diary, att, posts] = await parts;
+  const staff = me.role === "teacher" || me.role === "observer";
+  const cid = me.role === "teacher" ? (classes.find((c) => c.id === S.classId) ? S.classId : pickClassId(classes)) : me.class_id;
+  const raw = { me, cid, classes, people, lessons, cards, questions, progress, board, checks, attempts, hw, diary, att, posts, stats: null };
+  if (staff) raw.stats = await (statsP || stats());
+  // ученику сервер сам считает рейтинг по его классу; учителю — переспрашиваем, если угадали класс неверно
+  if (me.role === "teacher" && cid !== guessCid) [raw.board, raw.checks] = await Promise.all([q(sb.rpc("leaderboard", { p_class: cid })), q(sb.rpc("checkins", { p_days: 60, p_class: cid }))]);
+  return raw;
+}
+function applyAll(raw) {
+  const { me, cid, classes, people, lessons, cards, questions, progress, board, checks, attempts, hw, diary, att, posts } = raw;
+  if (!S.preview) S.me = me;
+  S.classes = classes; S.classId = cid;
+  const staff = isStaff(), uid = S.me.uid;
   // всё, что показываем, относится к выбранному классу (у учителя это переключатель, у остальных — свой класс)
   const mine = (p) => p.role === "teacher" || (p.role !== "observer" && p.class_id === cid);
   const lessonsC = lessons.filter((l) => l.class_id === cid), lids = new Set(lessonsC.map((l) => l.id)), members = new Set(people.filter((p) => p.role === "student" && p.class_id === cid).map((p) => p.uid));
@@ -124,10 +178,13 @@ async function loadAll() {
   S.people = people.filter(mine); S.lessons = lessonsC;
   S.cards = cards.filter((c) => lids.has(c.lesson_id)); S.questions = questions.filter((x) => lids.has(x.lesson_id));
   S.progress = byKey(progress, "card_id"); S.attempts = attempts;
-  S.hw = staff ? hw.filter((h) => members.has(h.user_id)) : hw; S.diary = diary;
-  S.att = staff ? att.filter((a) => members.has(a.user_id)) : att; S.posts = posts.filter((x) => lids.has(x.lesson_id));
+  S.hw = staff ? hw.filter((h) => members.has(h.user_id)) : hw.filter((h) => h.user_id === uid); S.diary = diary;
+  S.att = staff ? att.filter((a) => members.has(a.user_id)) : att.filter((a) => a.user_id === uid); S.posts = posts.filter((x) => lids.has(x.lesson_id));
   S.board = byKey(board, "user_id"); setCheckins(checks);
-  if (staff) await loadTeacherStats(members);
+  if (staff && raw.stats) {
+    const [pr, cs, ts] = raw.stats;
+    S.tProg = byKey(pr.filter((r) => members.has(r.user_id)), "user_id"); S.tCards = byKey(cs, "card_id"); S.tTests = ts.filter((r) => members.has(r.user_id));
+  }
 }
 function setCheckins(rows) {
   S.checkins = {};

@@ -7,12 +7,15 @@ function createGasClient(url) {
   const TOKEN_KEY = "lemalar_token_v2", UID_KEY = "lemalar_uid_v2";
   let token = null, uid = null;
   try { token = localStorage.getItem(TOKEN_KEY); uid = localStorage.getItem(UID_KEY); } catch {}
-  let queue = [], timer = null;
+  let queue = [], timer = null, writes = 0;
+  const WRITE_RPC = ["award", "teacher_award", "reset_password", "upload_slide", "change_password", "claim_invite"];
+  const isWrite = (c) => (c.k === "q" && c.op !== "select") || (c.k === "rpc" && WRITE_RPC.includes(c.name));
 
   const setSession = (t, u) => { token = t; uid = u; try { t ? (localStorage.setItem(TOKEN_KEY, t), localStorage.setItem(UID_KEY, u)) : (localStorage.removeItem(TOKEN_KEY), localStorage.removeItem(UID_KEY)); } catch {} };
   const codeOf = (email) => String(email).split("@")[0];
 
   function send(call) {
+    if (isWrite(call)) writes++;
     return new Promise((resolve) => { queue.push({ call, resolve }); if (!timer) timer = setTimeout(flush, 15); });
   }
   async function flush() {
@@ -35,6 +38,7 @@ function createGasClient(url) {
       if (r.error && /unauthorized/.test(r.error.message)) expired = true;
       b.resolve(r);
     });
+    if (batch.some((b) => isWrite(b.call))) window.dispatchEvent(new Event("lemalar-write"));
     if (expired) { setSession(null, null); window.dispatchEvent(new Event("lemalar-unauthorized")); }
   }
 
@@ -60,6 +64,7 @@ function createGasClient(url) {
 
   return {
     isGas: true,
+    get writes() { return writes; },   // счётчик записей: фоновое обновление не затирает то, что ученик только что сделал
     from: (t) => new Q(t),
     rpc: (name, args = {}) => send({ k: "rpc", name, args }),
     auth: {

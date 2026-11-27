@@ -106,6 +106,12 @@ function render() {
   if (r.name === "t" && !isTeacher()) { return void (location.hash = isObserver() ? "#/o/overview" : "#/home"); }
   if (r.name === "o" && !isObserver()) { return void (location.hash = isTeacher() ? "#/t/overview" : "#/home"); }
   chrome(r);
+  // тренировка и тест начинаются только на свежих данных (иначе старый прогресс из копии мог бы перезаписать новый)
+  if (S.fromSnap && S.refreshing && !sess && !(tst && tst.started) && (r.name === "learn" || r.name === "test")) {
+    root.innerHTML = `<div class="boot">Обновляю данные…</div>`;
+    S.refreshing.finally(() => { if (route().name === r.name) render(); });
+    return;
+  }
   let v;
   try {
     switch (r.name) {
@@ -161,20 +167,64 @@ document.addEventListener("change", async (e) => {
   const fn = CHG[el.dataset.change]; if (!fn) return;
   try { await fn(el, e); } catch (err) { console.error(err); toast(errMsg(err), "err"); render(); }
 });
-window.addEventListener("hashchange", render);
+window.addEventListener("hashchange", () => { pendingRender = false; render(); });
 window.addEventListener("lemalar-unauthorized", () => { if (!S.me) return; S.me = null; auth = { mode: "login", step: 1, code: "", info: null }; toast("Сессия истекла — войдите снова", "err"); location.hash = ""; render(); });
 
 // ---------- запуск ----------
+// Фоновое обновление после показа сохранённой копии
+function refreshInBackground(tries = 2) {
+  if (!S.me || S.preview) return Promise.resolve();
+  const p = (S.refreshing = refreshOnce(tries).finally(() => { if (S.refreshing === p) S.refreshing = null; }));
+  return p;
+}
+async function refreshOnce(tries) {
+  const w0 = S.sb.writes || 0, uid = S.me.uid;
+  try {
+    const raw = await fetchAll({ uid });
+    if (!S.me || S.preview || S.me.uid !== uid) return;
+    // пока шла загрузка, ученик что-то сохранил — эти данные уже могут быть неполными, грузим ещё раз
+    if ((S.sb.writes || 0) !== w0) { if (tries > 1) return refreshOnce(tries - 1); return; }
+    applyAll(raw); snapSave(raw); S.fromSnap = 0; S.loadedAt = Date.now();
+    renderIfIdle();
+  } catch (e) {
+    console.warn(e);
+    if (S.me && S.fromSnap) toast("Нет связи с сервером — показаны сохранённые данные", "err");
+  }
+}
+// Перерисовать, только если это не помешает: не во время тренировки/теста и не пока человек печатает
+let pendingRender = false;
+function renderIfIdle() {
+  const a = document.activeElement, typing = a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName);
+  const filled = [...document.querySelectorAll("#app textarea, #app input[type=text]")].some((x) => x.value && x.value !== x.defaultValue);
+  if (sess || (tst && tst.started && !tst.done) || typing || filled) { pendingRender = true; updateChip(); return; }
+  pendingRender = false; render();
+}
+
 async function boot() {
   initClient();
+  let shown = false;
   try {
     const { data } = await S.sb.auth.getSession();
-    if (data.session) await afterAuth();
+    if (data.session) {
+      if (!S.demo && showFromSnapshot(data.session.user.id)) {   // сразу показываем прошлую копию, свежие данные — в фоне
+        shown = true; refreshInBackground(); render(); touchLater();
+      } else await afterAuth();
+    }
   } catch (e) { console.error(e); toast(errMsg(e), "err"); }
-  render();
-  if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register("sw.js").catch(() => {});
+  if (!shown) render();
+  if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
+    const hadSW = !!navigator.serviceWorker.controller, t0 = Date.now();
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+    // вышла новая версия сайта: если сайт только что открыт и ничего не происходит — тихо перезагружаем
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (hadSW && Date.now() - t0 < 20000 && !sess && !(tst && tst.started && !tst.done)) location.reload();
+    });
+  }
   document.addEventListener("visibilitychange", async () => {
-    if (document.visibilityState === "visible" && S.me) { try { await refreshBoard(); updateChip(); } catch {} }
+    if (document.visibilityState !== "visible" || !S.me || S.preview) return;
+    // приложение долго лежало в фоне — обновляем всё, иначе только рейтинг
+    if (Date.now() - (S.loadedAt || 0) > 10 * 60000) refreshInBackground();
+    else { try { await refreshBoard(); updateChip(); } catch {} }
   });
 }
 boot();

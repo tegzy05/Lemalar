@@ -60,7 +60,10 @@ function addDays_(ds, n) { const p = ds.split('-').map(Number); return new Date(
 function weekStart_(ds) { const p = ds.split('-').map(Number); const dow = new Date(Date.UTC(p[0], p[1] - 1, p[2])).getUTCDay(); return addDays_(ds, -((dow + 6) % 7)); }
 const ok_ = (data) => ({ data: data, error: null });
 const fail_ = (m) => { throw new Error(m); };
-function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k); }
+// Настройки скрипта читаются один раз за выполнение (каждое обращение к PropertiesService стоит ~30–50 мс)
+let PROPS_ = null;
+function prop_(k) { if (!PROPS_) PROPS_ = PropertiesService.getScriptProperties().getProperties(); return PROPS_[k] === undefined ? null : PROPS_[k]; }
+function setProp_(k, v) { PropertiesService.getScriptProperties().setProperty(k, v); if (PROPS_) PROPS_[k] = String(v); }
 
 function fromCell_(v, c) {
   if (v === '' || v === null || v === undefined) return c.t === 'b' ? false : null;
@@ -83,13 +86,58 @@ function toCell_(v, c) {
   }
 }
 
+// ---------------------------------------------------------------- кэш листов
+// Чтение листа Таблицы стоит 0,1–0,5 с, а открытие самой Таблицы ещё ~0,3–1 с. Поэтому копия каждого листа хранится
+// в кэше скрипта (CacheService, сжато). Все записи сайта обновляют и лист, и кэш, поэтому данные в кэше всегда актуальны.
+// Если правите листы вручную — меню «Лемалар → Обновить кэш» (или функция clearCache); правки ячеек сбрасываются сами (onEdit).
+const CACHE_TTL = 21600;           // 6 часов — максимум, который разрешает Google
+const CACHE_CHUNK = 90000;         // одно значение кэша — не больше 100 КБ
+const ckey_ = (name) => 'tbl:' + SCHEMA_VER + ':' + name;
+function cacheMetaAll_() {
+  try { return CacheService.getScriptCache().getAll(Object.keys(SCHEMA).map(ckey_)) || {}; } catch (e) { return {}; }
+}
+function cacheChunks_(metas) {   // одним запросом достаём все части всех листов
+  const keys = [];
+  Object.keys(metas).forEach((k) => { const m = String(metas[k]).split('|'), n = Number(m[1]); for (let i = 0; i < n; i++) keys.push(k + ':' + m[0] + ':' + i); });
+  if (!keys.length) return {};
+  try { return CacheService.getScriptCache().getAll(keys) || {}; } catch (e) { return {}; }
+}
+function cacheDecode_(db, name) {
+  const meta = db.metas[ckey_(name)]; if (!meta) return null;
+  const m = String(meta).split('|'), n = Number(m[1]), parts = [];
+  for (let i = 0; i < n; i++) { const v = db.chunks[ckey_(name) + ':' + m[0] + ':' + i]; if (v == null) return null; parts.push(v); }
+  try { return JSON.parse(Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(parts.join('')), 'application/x-gzip')).getDataAsString()); }
+  catch (e) { return null; }
+}
+function cacheWrite_(name, rows) {
+  const cache = CacheService.getScriptCache(), key = ckey_(name);
+  try {
+    const plain = rows.map((r) => { const o = {}; Object.keys(r).forEach((k) => { if (k[0] !== '_' || k === '_r') o[k] = r[k]; }); return o; });
+    const b64 = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(JSON.stringify(plain), 'application/json')).getBytes());
+    const ver = Utilities.getUuid().slice(0, 8), put = {}; let n = 0;
+    for (let i = 0; i < b64.length || i === 0; i += CACHE_CHUNK) put[key + ':' + ver + ':' + (n++)] = b64.slice(i, i + CACHE_CHUNK);
+    cache.putAll(put, CACHE_TTL);
+    cache.put(key, ver + '|' + n, CACHE_TTL);
+  } catch (e) { try { cache.remove(key); } catch (e2) {} }
+}
+function cacheDrop_(name) { try { CacheService.getScriptCache().remove(ckey_(name)); } catch (e) {} }
+/** Сбросить кэш (после ручных правок листов). Можно запустить из меню «Лемалар» в Таблице. */
+function clearCache() { try { CacheService.getScriptCache().removeAll(Object.keys(SCHEMA).map(ckey_)); } catch (e) {} return 'Кэш сброшен'; }
+/** Ручная правка ячейки на листе — сбрасываем кэш этого листа (простой триггер, настраивать не нужно). */
+function onEdit(e) { try { const n = e && e.range && e.range.getSheet().getName(); if (n && SCHEMA[n]) cacheDrop_(n); } catch (err) {} }
+// значение в том виде, в каком оно вернулось бы из листа (чтобы кэш и лист читались одинаково)
+function normRow_(def, o) { def.cols.forEach((c) => { o[c.n] = fromCell_(toCell_(o[c.n], c), c); }); return o; }
+
 // ---------------------------------------------------------------- доступ к листам
 function Table_(db, name) {
-  this.name = name; this.def = SCHEMA[name];
+  this.name = name; this.def = SCHEMA[name]; this.db = db; this.rewrite = false;
+  const cached = cacheDecode_(db, name);
+  if (cached) { this.rows = cached; this.fromCache = true; return; }
+  db.lockForFill_();
   this.sheet = db.ss.getSheetByName(name);
   if (!this.sheet) throw new Error('Нет листа «' + name + '». Запустите функцию setup().');
   const n = this.def.cols.length, last = this.sheet.getLastRow();
-  this.rows = []; this.rewrite = false;
+  this.rows = []; this.missed = true;
   if (last > 1) {
     const vals = this.sheet.getRange(2, 1, last - 1, n).getValues();
     for (let i = 0; i < vals.length; i++) {
@@ -113,10 +161,21 @@ Table_.prototype.remove = function (pred) {
   this.rows.forEach((r) => (pred(r) ? gone : keep).push(r));
   this.rows = keep; if (gone.length) this.rewrite = true; return gone;
 };
+Table_.prototype.sheet_ = function () {
+  if (!this.sheet) { this.sheet = this.db.ss.getSheetByName(this.name); if (!this.sheet) throw new Error('Нет листа «' + this.name + '». Запустите функцию setup().'); }
+  return this.sheet;
+};
 Table_.prototype.commit = function () {
-  const cols = this.def.cols, n = cols.length, sh = this.sheet;
+  const cols = this.def.cols, n = cols.length;
   const added = this.rows.filter((r) => r._new), dirty = this.rows.filter((r) => r._dirty && !r._new);
-  if (!this.rewrite && !added.length && !dirty.length) return;
+  if (!this.rewrite && !added.length && !dirty.length) {
+    // лист прочитан мимо кэша, пока у нас блокировка, — кладём его в кэш для следующих запросов
+    if (this.missed && this.db.canFill_()) { cacheWrite_(this.name, this.rows); this.missed = false; }
+    return;
+  }
+  cacheDrop_(this.name);   // сначала сбрасываем кэш: если запись в лист оборвётся, следующий запрос прочитает лист заново
+  const sh = this.sheet_();
+  added.concat(dirty).forEach((r) => normRow_(this.def, r));
   const fmtRow = cols.map((c) => (c.t === 'n' ? '0' : '@'));
   const toRow = (o) => cols.map((c) => toCell_(o[c.n], c));
   const ensure = (lastRow) => { const mx = sh.getMaxRows(); if (lastRow > mx) sh.insertRowsAfter(mx, lastRow - mx + 200); };
@@ -139,13 +198,26 @@ Table_.prototype.commit = function () {
     }
   }
   this.rows.forEach((r) => { delete r._new; delete r._dirty; });
-  this.rewrite = false;
+  this.rewrite = false; this.missed = false;
+  cacheWrite_(this.name, this.rows);
 };
-function DB_() {
+function DB_(opts) {
   const id = prop_('SSID');
   if (!id) throw new Error('Не выполнена настройка: запустите функцию setup() в редакторе скриптов.');
-  this.ss = SpreadsheetApp.openById(id); this.tabs = {};
+  this.ssid = id; this.tabs = {}; this.locked = !!(opts && opts.locked); this.fillLock = null;
+  if (opts && opts.noCache) { this.metas = {}; this.chunks = {}; }
+  else { this.metas = cacheMetaAll_(); this.chunks = cacheChunks_(this.metas); }
 }
+// Таблица открывается только когда действительно нужна (запись или промах кэша)
+Object.defineProperty(DB_.prototype, 'ss', { get: function () { return this.ss_ || (this.ss_ = SpreadsheetApp.openById(this.ssid)); } });
+// Промах кэша в запросе только на чтение: читаем лист под блокировкой, чтобы не положить в кэш устаревшие данные
+DB_.prototype.lockForFill_ = function () {
+  if (this.locked || this.fillLock !== null) return;
+  const l = LockService.getScriptLock();
+  this.fillLock = l.tryLock(500) ? l : false;
+};
+DB_.prototype.canFill_ = function () { return this.locked || !!this.fillLock; };
+DB_.prototype.release = function () { if (this.fillLock) { try { this.fillLock.releaseLock(); } catch (e) {} } this.fillLock = false; };
 DB_.prototype.t = function (name) { return this.tabs[name] || (this.tabs[name] = new Table_(this, name)); };
 DB_.prototype.commit = function () { const self = this; Object.keys(this.tabs).forEach(function (k) { self.tabs[k].commit(); }); };
 
@@ -205,7 +277,7 @@ function processBatch_(req) {
   const lock = calls.some(isWrite_) ? LockService.getScriptLock() : null;
   if (lock) lock.waitLock(25000);
   try {
-    const db = new DB_(), ctx = authCtx_(db, req.token);
+    const db = new DB_({ locked: !!lock }), ctx = authCtx_(db, req.token);
     const results = calls.map((c) => {
       try {
         if (c.k === 'auth') return authCall_(db, c);
@@ -214,7 +286,7 @@ function processBatch_(req) {
         return fail_('bad_call');
       } catch (err) { return { data: null, error: { message: String(err.message || err) } }; }
     });
-    db.commit();
+    try { db.commit(); } finally { db.release(); }
     return { results: results };
   } finally { if (lock) lock.releaseLock(); }
 }
@@ -602,11 +674,11 @@ function mentorShare_(db, mentee, gained, today) {
 /** Запустить ОДИН раз из редактора: создаёт листы и запись учителя. */
 function setup() {
   const ss = SpreadsheetApp.getActive(), props = PropertiesService.getScriptProperties();
-  props.setProperty('SSID', ss.getId());
+  props.setProperty('SSID', ss.getId()); PROPS_ = null;
   if (!props.getProperty('SECRET')) props.setProperty('SECRET', uuid_() + uuid_() + uuid_());
-  ensureSchema_(ss);
+  ensureSchema_(ss); clearCache();
   ['Sheet1', 'Лист1'].forEach((n) => { const s = ss.getSheetByName(n); if (s && s.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(s); });
-  const db = new DB_(), profs = db.t('profiles');
+  const db = new DB_({ locked: true, noCache: true }), profs = db.t('profiles');
   let t = profs.rows.find((r) => r.role === 'teacher');
   if (!t) {
     const code = (TEACHER_CODE || '').trim().toUpperCase() || randomCode_(10);
@@ -642,11 +714,11 @@ function migrate_(db) {
 function repairClasses() {
   const props = PropertiesService.getScriptProperties();
   if (!props.getProperty('SSID')) props.setProperty('SSID', SpreadsheetApp.getActive().getId());
-  ensureSchema_(SpreadsheetApp.getActive());
-  const db = new DB_();
+  ensureSchema_(SpreadsheetApp.getActive()); clearCache(); PROPS_ = null;
+  const db = new DB_({ locked: true, noCache: true });
   migrate_(db); db.commit();
   props.setProperty('SCHEMA_VER', SCHEMA_VER);
-  const db2 = new DB_(), out = [];
+  const db2 = new DB_({ noCache: true }), out = [];
   db2.t('classes').rows.forEach((c) => {
     out.push('Класс «' + c.name + '»: учеников ' + db2.t('profiles').rows.filter((p) => p.role === 'student' && p.class_id === c.id).length + ', уроков ' + db2.t('lessons').rows.filter((l) => l.class_id === c.id).length);
   });
@@ -664,10 +736,10 @@ function ensureMigrated_() {
   if (prop_('SCHEMA_VER') === SCHEMA_VER || !prop_('SSID')) return;
   const lock = LockService.getScriptLock(); lock.waitLock(25000);
   try {
-    if (prop_('SCHEMA_VER') === SCHEMA_VER) return;
+    if (PropertiesService.getScriptProperties().getProperty('SCHEMA_VER') === SCHEMA_VER) { PROPS_ = null; return; }
     ensureSchema_(SpreadsheetApp.openById(prop_('SSID')));
-    const db = new DB_(); migrate_(db); db.commit();
-    PropertiesService.getScriptProperties().setProperty('SCHEMA_VER', SCHEMA_VER);
+    const db = new DB_({ locked: true, noCache: true }); migrate_(db); db.commit();
+    setProp_('SCHEMA_VER', SCHEMA_VER);
   } finally { lock.releaseLock(); }
 }
 // ================================================================ УВЕДОМЛЕНИЯ НА ПОЧТУ
@@ -720,9 +792,10 @@ function notifyDigest() {
 
 /** Аварийно: забыли пароль учителя. Запустите эту функцию в редакторе, затем на сайте откройте «Регистрация», введите код учителя и задайте новый пароль. */
 function resetTeacherPassword() {
-  const db = new DB_(), t = db.t('profiles').rows.find((r) => r.role === 'teacher');
+  const lock = LockService.getScriptLock(); lock.waitLock(25000);
+  const db = new DB_({ locked: true, noCache: true }), t = db.t('profiles').rows.find((r) => r.role === 'teacher');
   must_(t, 'Учитель не найден — сначала запустите setup()');
-  t.auth_id = null; t.salt = null; t.hash = null; t.pwv = (t.pwv || 0) + 1; db.t('profiles').touch(t); db.commit();
+  t.auth_id = null; t.salt = null; t.hash = null; t.pwv = (t.pwv || 0) + 1; db.t('profiles').touch(t); db.commit(); lock.releaseLock();
   const msg = 'Пароль учителя сброшен. На сайте: «Регистрация» → код ' + t.code + ' → новый пароль.';
   Logger.log(msg); return msg;
 }
@@ -732,7 +805,8 @@ function randomCode_(n) {
   return s;
 }
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu('Лемалар').addItem('Обновить лист «Сводка»', 'refreshSummary').addToUi();
+  SpreadsheetApp.getUi().createMenu('Лемалар').addItem('Обновить лист «Сводка»', 'refreshSummary')
+    .addItem('Обновить кэш сайта (после ручных правок листов)', 'clearCache').addToUi();
 }
 /** Лист «Сводка» — удобная таблица по ученикам для печати/диаграмм. Обновляется из меню «Лемалар». */
 function refreshSummary() {
